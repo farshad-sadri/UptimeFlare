@@ -3,7 +3,19 @@ main = "src/index.ts"
 compatibility_date = "2025-04-02"
 compatibility_flags = [ "nodejs_compat" ]
 
+[triggers]
+crons = ["* * * * *"]
+
 [[d1_databases]]
 binding = "UPTIMEFLARE_D1"
 database_name = "uptimeflare_d1"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "d5741566-6060-4206-873f-b419bb1e6e52"
+
+[durable_objects]
+bindings = [
+  { name = "REMOTE_CHECKER_DO", class_name = "RemoteChecker" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RemoteChecker"]

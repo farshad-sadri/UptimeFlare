@@ -29,6 +29,28 @@ function withTimeout<T>(millis: number, promise: Promise<T>): Promise<T> {
   return Promise.race([promise, timeout])
 }
 
+function getServiceDisplayLink(monitor: any): string {
+  if (!monitor) return ''
+  if (monitor.id === 'mellipayamak_sms_service') {
+    return 'https://console.melipayamak.com'
+  }
+  if (monitor.target) {
+    if (monitor.target.startsWith('http://') || monitor.target.startsWith('https://')) {
+      try {
+        const u = new URL(monitor.target)
+        if (u.hostname.includes('melipayamak.com')) {
+          return 'https://console.melipayamak.com'
+        }
+        return monitor.target
+      } catch (e) {
+        return monitor.target
+      }
+    }
+    return monitor.target
+  }
+  return monitor.statusPageLink || ''
+}
+
 function formatStatusChangeNotification(
   monitor: any,
   isUp: boolean,
@@ -37,33 +59,41 @@ function formatStatusChangeNotification(
   reason: string,
   timeZone: string
 ) {
-  const dateFormatter = new Intl.DateTimeFormat('en-US', {
-    month: 'numeric',
+  const shamsiFormatter = new Intl.DateTimeFormat('fa-IR', {
+    timeZone: timeZone || 'Asia/Tehran',
+    year: 'numeric',
+    month: '2-digit',
     day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
     hour12: false,
-    timeZone: timeZone,
   })
 
-  let downtimeDuration = Math.round((timeNow - timeIncidentStart) / 60)
-  const timeNowFormatted = dateFormatter.format(new Date(timeNow * 1000))
-  const timeIncidentStartFormatted = dateFormatter.format(new Date(timeIncidentStart * 1000))
+  const gregFormatter = new Intl.DateTimeFormat('en-CA', {
+    timeZone: timeZone || 'Asia/Tehran',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+
+  const downtimeDuration = Math.max(1, Math.round((timeNow - timeIncidentStart) / 60))
+  const shamsiNow = shamsiFormatter.format(new Date(timeNow * 1000))
+  const gregNow = gregFormatter.format(new Date(timeNow * 1000))
+  const shamsiStart = shamsiFormatter.format(new Date(timeIncidentStart * 1000))
+  const gregStart = gregFormatter.format(new Date(timeIncidentStart * 1000))
+
+  const serviceLink = getServiceDisplayLink(monitor)
+  const linkLine = serviceLink ? `\n🔗 نشانی سرویس: ${serviceLink}` : ''
 
   if (isUp) {
-    return `✅ ${monitor.name} is up! \nThe service is up again after being down for ${downtimeDuration} minutes.`
+    return `✅ رفع اختلال: ${monitor.name}\nسرویس مجدداً فعال و پایدار گردید.${linkLine}\n\n⏱ مدت زمان قطعی: ${downtimeDuration} دقیقه\n📅 تاریخ شمسی: ${shamsiNow}\n🗓 تاریخ میلادی: ${gregNow}\n🌐 سامانه وضعیت: https://status.petimar.net`
   } else if (timeNow == timeIncidentStart) {
-    return `🔴 ${
-      monitor.name
-    } is currently down. \nService is unavailable at ${timeNowFormatted}. \nIssue: ${
-      reason || 'unspecified'
-    }`
+    return `🔴 هشدار قطعی: ${monitor.name}\nسرویس از دسترس خارج شده است.${linkLine}\n\n⚠️ جزئیات خطا: ${reason || 'عدم دریافت پاسخ'}\n📅 تاریخ شمسی: ${shamsiNow}\n🗓 تاریخ میلادی: ${gregNow}\n🌐 سامانه وضعیت: https://status.petimar.net`
   } else {
-    return `🔴 ${
-      monitor.name
-    } is still down. \nService is unavailable since ${timeIncidentStartFormatted} (${downtimeDuration} minutes). \nIssue: ${
-      reason || 'unspecified'
-    }`
+    return `🔴 تداوم قطعی: ${monitor.name}\nسرویس همچنان در دسترس نمی‌باشد.${linkLine}\n\n⏱ مدت زمان قطعی تا این لحظه: ${downtimeDuration} دقیقه\n⚠️ جزئیات خطا: ${reason || 'عدم دریافت پاسخ'}\n📅 زمان شروع (شمسی): ${shamsiStart}\n🗓 زمان شروع (میلادی): ${gregStart}\n🌐 سامانه وضعیت: https://status.petimar.net`
   }
 }
 
@@ -196,6 +226,7 @@ export {
   fetchTimeout,
   withTimeout,
   webhookNotify,
+  getServiceDisplayLink,
   formatStatusChangeNotification,
   formatAndNotify,
 }

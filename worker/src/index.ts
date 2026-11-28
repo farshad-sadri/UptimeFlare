@@ -2,8 +2,9 @@ import { DurableObject } from 'cloudflare:workers'
 import { MonitorTarget } from '../../types/config'
 import { workerConfig } from '../../uptime.config'
 import { doMonitor, getStatus } from './monitor'
-import { formatAndNotify, getWorkerLocation } from './util'
+import { formatAndNotify, getServiceDisplayLink, getWorkerLocation } from './util'
 import { CompactedMonitorStateWrapper, getFromStore, setToStore } from './store'
+import { renderStatusPage } from './render'
 import pLimit from 'p-limit'
 
 export interface Env {
@@ -247,6 +248,300 @@ const Worker = {
     } else {
       console.log('Skipping state update due to cooldown period.')
     }
+  },
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url)
+    const state = new CompactedMonitorStateWrapper(await getFromStore(env, 'state'))
+
+    const BOT_TOKEN = '9235185859:AAEe4jAd5E-o6sDvoxToNxfy0-btckzH_ts'
+    const AUTHORIZED_CHATS = ['91701266', '39905995']
+
+    // 1. Telegram Webhook Handler (For /start, access verification, and /status)
+    if (request.method === 'POST' && url.pathname === '/telegram-webhook') {
+      try {
+        const update = await request.json<any>()
+        const message = update?.message || update?.edited_message
+        if (message && message.chat && message.chat.id) {
+          const chatId = String(message.chat.id)
+          const firstName = message.from?.first_name || 'کاربر گرامی'
+          const text = (message.text || '').trim()
+
+          const isAuthorized = AUTHORIZED_CHATS.includes(chatId)
+
+          let replyText = ''
+
+          if (isAuthorized) {
+            if (text === '/status') {
+              let monitorStatuses = ''
+              let totalUptimeSum = 0
+
+              for (const m of workerConfig.monitors) {
+                const incLen = state.incidentLen(m.id)
+                let isUp = true
+                let downSec = 0
+
+                for (let i = 0; i < incLen; i++) {
+                  try {
+                    const inc = state.getIncident(m.id, i)
+                    if (!inc.error || inc.error[0] === 'dummy') continue
+                    const start = inc.start[0]
+                    const end = inc.end || Math.round(Date.now() / 1000)
+                    downSec += Math.max(0, end - start)
+                  } catch (e) {}
+                }
+
+                if (incLen > 0) {
+                  try {
+                    const lastInc = state.getIncident(m.id, incLen - 1)
+                    if (lastInc.end === null) isUp = false
+                  } catch (e) {}
+                }
+
+                const totalSec = 90 * 86400
+                const uptimeNum = Math.max(0, Math.min(100, ((totalSec - downSec) / totalSec) * 100))
+                totalUptimeSum += uptimeNum
+                const uptimeVal = uptimeNum.toFixed(3) + '%'
+
+                const icon = isUp ? '✅' : '🔴'
+                const statusStr = isUp ? 'پایدار و آنلاین' : 'دارای اختلال'
+                const link = getServiceDisplayLink(m)
+                monitorStatuses += `${icon} *${m.name}*\n   └ نشانی: ${link}\n   └ وضعیت: ${statusStr}\n   └ پایداری ۹۰ روزه: ${uptimeVal}\n\n`
+              }
+
+              const overallUptimeVal =
+                workerConfig.monitors.length > 0
+                  ? (totalUptimeSum / workerConfig.monitors.length).toFixed(3) + '%'
+                  : '100.000%'
+
+              const shamsiTime = new Intl.DateTimeFormat('fa-IR', {
+                timeZone: 'Asia/Tehran',
+                dateStyle: 'short',
+                timeStyle: 'medium',
+              }).format(new Date())
+
+              replyText = `📊 وضعیت لحظه‌ای سرویس‌های پتــیمار:\n🔹 پایداری کل سامانه‌ها: ${overallUptimeVal}\n\n${monitorStatuses}⏰ زمان استعلام: ${shamsiTime}\n🌐 مشاهده زنده: https://status.petimar.net`
+            } else {
+              // Welcome message for /start and greetings
+              replyText = `👋 سلام ${firstName} عزیز،\n\n✅ شما دسترسی مجاز به سامانه پایشگر پایداری سرویس‌های پتــیمار را دارید و خوش آمدید.\n\n🔔 تمام هشدارهای لحظه‌ای مربوط به بروز اختلال، قطعی یا رفع مشکل سرویس‌ها به صورت خودکار برای شما ارسال خواهد شد.\n\n🌐 صفحه وضعیت زنده:\nhttps://status.petimar.net\n\n💡 برای بررسی وضعیت فعلی در هر زمان، می‌توانید دستور /status را ارسال فرمایید.`
+            }
+          } else {
+            // Unauthorized user
+            replyText = `⛔️ دسترسی غیرمجاز!\n\nسلام ${firstName} گرامی،\nشما در حال حاضر دسترسی به دریافت هشدارهای سامانه پایشگر پتــیمار را ندارید.\n\nلطفاً جهت هماهنگی و فعال‌سازی دسترسی، با مدیر فنی تماس حاصل فرمایید.\n\n🆔 شناسه کاربری شما (Chat ID):\n\`${chatId}\``
+          }
+
+          // Send response back to Telegram chat
+          await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              chat_id: chatId,
+              text: replyText,
+              parse_mode: 'Markdown',
+            }),
+          })
+        }
+        return new Response('OK', { status: 200 })
+      } catch (err: any) {
+        console.error('Error handling Telegram webhook:', err)
+        return new Response('OK', { status: 200 })
+      }
+    }
+
+    if (url.pathname === '/setup-bot-webhook') {
+      const webhookUrl = 'https://status.petimar.net/telegram-webhook'
+      const tgRes = await fetch(
+        `https://api.telegram.org/bot${BOT_TOKEN}/setWebhook?url=${encodeURIComponent(
+          webhookUrl
+        )}&drop_pending_updates=true`
+      )
+      const data = await tgRes.json()
+      return new Response(JSON.stringify({ webhookUrl, telegramResponse: data }), {
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+
+    if (url.pathname === '/setup-bot-profile') {
+      const results: any = {}
+
+      // 1. setMyName
+      const nameRes = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/setMyName`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'پایشگر پایداری پتــیمار' }),
+      })
+      results.name = await nameRes.json()
+
+      // 2. setMyShortDescription (About)
+      const aboutRes = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/setMyShortDescription`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          short_description: 'سامانه پایش آنلاین و لحظه‌ای پایداری وب‌سایت، سرویس‌ها و زیرساخت‌های پتــیمار',
+        }),
+      })
+      results.about = await aboutRes.json()
+
+      // 3. setMyDescription (Description before start)
+      const descText =
+        'سامانه رسمی پایش وضعیت و آپ‌تایم سرویس‌های پتــیمار (Petimar).\n\n🔔 اطلاع‌رسانی خودکار و لحظه‌ای در صورت بروز اختلال یا قطعی\n✅ اعلام رفع اختلال و بازگشت به شرایط پایدار\n📊 استعلام آنلاین سلامت سرویس‌ها با دستور /status\n\n🌐 مشاهده داشبورد زنده:\nhttps://status.petimar.net'
+      const descRes = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/setMyDescription`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ description: descText }),
+      })
+      results.description = await descRes.json()
+
+      // 4. setMyCommands
+      const commandsRes = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/setMyCommands`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          commands: [
+            { command: 'start', description: 'بررسی سطح دسترسی و راهنمای ربات' },
+            { command: 'status', description: 'استعلام لحظه‌ای وضعیت کلیه سرویس‌ها' },
+          ],
+        }),
+      })
+      results.commands = await commandsRes.json()
+
+      return new Response(JSON.stringify(results), {
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+
+    if (url.pathname === '/trigger') {
+      try {
+        await Worker.scheduled({} as any, env, ctx)
+        return new Response(JSON.stringify({ status: 'success', message: 'Manual check completed' }), {
+          headers: { 'Content-Type': 'application/json' },
+        })
+      } catch (err: any) {
+        return new Response(JSON.stringify({ status: 'error', error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+    }
+
+    if (url.pathname === '/bot-info') {
+      const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/getMe`)
+      return new Response(await res.text(), { headers: { 'Content-Type': 'application/json' } })
+    }
+
+    if (url.pathname === '/bot-updates') {
+      const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/getUpdates`)
+      return new Response(await res.text(), { headers: { 'Content-Type': 'application/json' } })
+    }
+
+    if (url.pathname === '/test-telegram') {
+      try {
+        const shamsiTime = new Intl.DateTimeFormat('fa-IR', {
+          timeZone: 'Asia/Tehran',
+          dateStyle: 'short',
+          timeStyle: 'medium',
+        }).format(new Date())
+
+        const gregTime = new Intl.DateTimeFormat('en-CA', {
+          timeZone: 'Asia/Tehran',
+          dateStyle: 'short',
+          timeStyle: 'medium',
+        }).format(new Date())
+
+        const testMsg = `🔔 [پایشگر پایداری سرویس‌های پتــیمار]\n✅ تست موفقیت‌آمیز قالب جدید اعلان‌های تلگرام همراه با درج نشانی سرویس‌ها.\n\n🔗 نشانی نمونه: https://petimar.net\n📅 تاریخ شمسی: ${shamsiTime}\n🗓 تاریخ میلادی: ${gregTime}\n🌐 سامانه وضعیت: https://status.petimar.net`
+
+        const results: any[] = []
+        for (const chatId of AUTHORIZED_CHATS) {
+          const tgRes = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              chat_id: chatId,
+              text: testMsg,
+            }),
+          })
+          results.push({ chatId, ok: tgRes.ok, status: tgRes.status, data: await tgRes.json() })
+        }
+        return new Response(JSON.stringify({ success: true, results }), {
+          headers: { 'Content-Type': 'application/json' },
+        })
+      } catch (err: any) {
+        return new Response(JSON.stringify({ success: false, error: err?.message || String(err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+    }
+
+    if (url.pathname === '/api/data') {
+      let monitors: Record<string, any> = {}
+      for (const m of workerConfig.monitors) {
+        const incLen = state.incidentLen(m.id)
+        let isUp = true
+        let error = 'OK'
+        if (incLen > 0) {
+          try {
+            const lastInc = state.getIncident(m.id, incLen - 1)
+            if (lastInc.end === null) {
+              isUp = false
+              error = lastInc.error[lastInc.error.length - 1]
+            }
+          } catch (e) {}
+        }
+        const lat = state.getLastLatency(m.id)
+        monitors[m.id] = {
+          name: m.name,
+          tooltip: m.tooltip,
+          up: isUp,
+          latency: lat.ping,
+          location: lat.loc,
+          message: error,
+        }
+      }
+
+      return new Response(
+        JSON.stringify({
+          success: true,
+          up: state.data.overallUp,
+          down: state.data.overallDown,
+          lastUpdate: state.data.lastUpdate,
+          monitors,
+        }),
+        {
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Access-Control-Allow-Origin': '*',
+          },
+        }
+      )
+    }
+
+    if (url.pathname === '/api/badge') {
+      const isUp = state.data.overallDown === 0
+      const color = isUp ? '#46DEA3' : '#EF4444'
+      const textColor = isUp ? '#13A28A' : '#ffffff'
+      const statusText = isUp ? 'عملیاتی' : 'اختلال'
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="135" height="22" viewBox="0 0 135 22">
+        <rect width="68" height="22" rx="4" fill="${color}"/>
+        <rect x="67" width="68" height="22" rx="4" fill="#272A2B"/>
+        <rect x="64" width="6" height="22" fill="#272A2B"/>
+        <text x="34" y="15" fill="${textColor}" text-anchor="middle" font-family="'Vazirmatn', -apple-system, sans-serif" font-size="11" font-weight="700">${statusText}</text>
+        <text x="101" y="15" fill="#ffffff" text-anchor="middle" font-family="'Vazirmatn', -apple-system, sans-serif" font-size="11" font-weight="700">پتــیمار</text>
+      </svg>`
+      return new Response(svg, {
+        headers: {
+          'Content-Type': 'image/svg+xml; charset=utf-8',
+          'Cache-Control': 'no-cache, no-store, must-revalidate',
+        },
+      })
+    }
+
+    // Default route: Render beautiful Status Page HTML
+    const html = renderStatusPage(state)
+    return new Response(html, {
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+      },
+    })
   },
 }
 
